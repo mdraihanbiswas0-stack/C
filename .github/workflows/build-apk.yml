@@ -1,0 +1,174 @@
+name: Build Calcuflow APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths:
+      - "calcuflow-v101.zip"
+      - "**.zip"
+      - ".github/workflows/build-apk.yml"
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: "Path to ZIP file in repository"
+        required: true
+        default: "calcuflow-v101.zip"
+      build_type:
+        description: "Build variant (debug or release)"
+        required: true
+        default: "debug"
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate and extract ZIP archive
+        id: extract
+        shell: bash
+        run: |
+          set -e
+          ZIP_CANDIDATE="${{ inputs.zip_file || 'calcuflow-v101.zip' }}"
+          if [ ! -f "$ZIP_CANDIDATE" ]; then
+            ZIP_CANDIDATE=$(find . -maxdepth 3 -name "calcuflow*.zip" | head -n 1)
+          fi
+          if [ -z "$ZIP_CANDIDATE" ] || [ ! -f "$ZIP_CANDIDATE" ]; then
+            echo "ZIP file not found! Please upload calcuflow-v101.zip to the repo."
+            exit 1
+          fi
+
+          mkdir -p _extracted
+          unzip -q -o "$ZIP_CANDIDATE" -d _extracted
+
+          if [ -d "_extracted/project" ]; then
+            cp -rf _extracted/project/. ./
+          else
+            cp -rf _extracted/. ./
+          fi
+
+          echo "Extracted from: $ZIP_CANDIDATE"
+          ls -la
+
+      - name: Setup Node.js and Python
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Java (JDK 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Validate www and run pre-build scripts
+        shell: bash
+        run: |
+          set -e
+          if [ -f "scripts/check-www.mjs" ]; then
+            node scripts/check-www.mjs
+          fi
+          if [ -f "scripts/inventory.mjs" ]; then
+            node scripts/inventory.mjs || true
+          fi
+
+      - name: Prepare Android project & apply overlay
+        shell: bash
+        run: |
+          set -e
+          if [ ! -d "android" ] && [ -f "package.json" ]; then
+            npm install --no-audit --no-fund
+            if grep -q "@capacitor/android" package.json; then
+              npx cap init Calcuflow com.jonaki.calcuflow --web-dir=www || true
+              npx cap add android || true
+            fi
+          fi
+
+          if [ -d "android-overlay" ] && [ -d "android/app/src/main" ]; then
+            MAIN_DIR="android/app/src/main"
+            mkdir -p "$MAIN_DIR/java" "$MAIN_DIR/kotlin" "$MAIN_DIR/res" "$MAIN_DIR/assets"
+
+            [ -d "android-overlay/java" ] && cp -rf android-overlay/java/. "$MAIN_DIR/java/"
+            [ -d "android-overlay/kotlin" ] && cp -rf android-overlay/kotlin/. "$MAIN_DIR/kotlin/"
+            [ -d "android-overlay/res" ] && cp -rf android-overlay/res/. "$MAIN_DIR/res/"
+            [ -d "android-overlay/assets" ] && cp -rf android-overlay/assets/. "$MAIN_DIR/assets/"
+            [ -d "android-overlay/web" ] && cp -rf android-overlay/web/. "www/"
+
+            if [ -d "android-overlay/modules" ]; then
+              for mod in android-overlay/modules/*; do
+                [ -d "$mod" ] || continue
+                [ -d "$mod/java" ] && cp -rf "$mod/java/." "$MAIN_DIR/java/"
+                [ -d "$mod/kotlin" ] && cp -rf "$mod/kotlin/." "$MAIN_DIR/kotlin/"
+                [ -d "$mod/res" ] && cp -rf "$mod/res/." "$MAIN_DIR/res/"
+                for sub in xml values layout drawable drawable-nodpi mipmap-hdpi mipmap-xxhdpi; do
+                  if [ -d "$mod/$sub" ]; then
+                    mkdir -p "$MAIN_DIR/res/$sub"
+                    cp -rf "$mod/$sub/." "$MAIN_DIR/res/$sub/"
+                  fi
+                done
+              done
+            fi
+          fi
+
+          for py in scripts/make-icons.py scripts/make-browser-logo.py scripts/make-pad-widget-logos.py scripts/make-logo2.py scripts/make-tbdate-preview.py scripts/optimize-res.py; do
+            if [ -f "$py" ]; then
+              python3 "$py" || true
+            fi
+          done
+
+          for mjs in scripts/pad-variant.mjs scripts/autowire-pads.mjs scripts/patch-android.mjs; do
+            if [ -f "$mjs" ]; then
+              node "$mjs" || true
+            fi
+          done
+
+          if [ -d "android" ] && [ -f "package.json" ] && grep -q "@capacitor/cli" package.json; then
+            npx cap sync android || true
+          fi
+
+      - name: Build Android APK
+        shell: bash
+        run: |
+          set -e
+          if [ ! -d "android" ]; then
+            echo "Android Gradle project ('android/') not found. Check project structure or add Capacitor/Gradle template."
+            exit 1
+          fi
+
+          cd android
+          chmod +x gradlew
+          BUILD_TYPE="${{ inputs.build_type || 'debug' }}"
+          if [ "$BUILD_TYPE" = "release" ]; then
+            ./gradlew assembleRelease --stacktrace
+          else
+            ./gradlew assembleDebug --stacktrace
+          fi
+
+      - name: Verify build output
+        shell: bash
+        run: |
+          set -e
+          if [ -f "scripts/verify-build.mjs" ]; then
+            node scripts/verify-build.mjs || true
+          fi
+          find android/app/build/outputs/apk -type f -name "*.apk" -print
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: calcuflow-apk
+          path: android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
